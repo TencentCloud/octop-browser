@@ -79,6 +79,32 @@ def ensure_xdg_runtime_dir(env: dict[str, str] | None = None) -> Path | None:
     return path
 
 
+def ensure_writable_xdg_dirs(env: dict[str, str]) -> None:
+    """Ensure ``XDG_CONFIG_HOME`` and ``XDG_CACHE_HOME`` are writable on Linux.
+
+    In read-only-HOME sandboxes (e.g. Bubblewrap / hardened containers), Chrome's
+    ``chrome_crashpad_handler`` crashes immediately with ``--database is required``
+    unless ``XDG_CONFIG_HOME`` points to a writable directory.
+    """
+    if not _is_linux():
+        return
+    token = _temp_scope_token()
+    home = Path(env.get("HOME") or Path.home())
+    defaults = (
+        ("XDG_CONFIG_HOME", home / ".config", Path(f"/tmp/octop-xdg-config-{token}")),
+        ("XDG_CACHE_HOME", home / ".cache", Path(f"/tmp/octop-xdg-cache-{token}")),
+    )
+    for key, default_dir, fallback in defaults:
+        configured = env.get(key)
+        candidate = Path(configured) if configured else default_dir
+        if _probe_writable(candidate):
+            continue
+        fallback.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(fallback, 0o700)
+        env[key] = str(fallback)
+
+
 def clear_profile_locks(profile_dir: Path) -> list[str]:
     """Remove Chrome ProcessSingleton lock files. Returns cleared names."""
     cleared: list[str] = []
@@ -156,9 +182,18 @@ def ensure_profile_writable(profile: Profile) -> Profile:
         data_dir.chmod(0o700)
 
     # /root/... is frequently blocked for the Chrome binary by host security
-    # agents even when the Octop/Python process can write there.
+    # agents even when the Octop/Python process can write there. Callers that
+    # explicitly mount a persistent profile under /root inside a container can
+    # opt out of relocation via OCTOP_KEEP_PROFILE_DIR=1.
+    keep_under_root = os.environ.get("OCTOP_KEEP_PROFILE_DIR", "").strip() in {
+        "1",
+        "true",
+        "yes",
+    }
     needs_relocate = (
-        sys.platform.startswith("linux") and _under_root_home(data_dir)
+        sys.platform.startswith("linux")
+        and _under_root_home(data_dir)
+        and not keep_under_root
     ) or (not _probe_writable(data_dir))
     if not needs_relocate:
         return profile
@@ -208,6 +243,7 @@ def prepare_chrome_launch(profile: Profile) -> tuple[Profile, dict[str, str]]:
     """Make *profile* safe to launch and return ``(profile, env)`` for Popen."""
     env = os.environ.copy()
     ensure_xdg_runtime_dir(env)
+    ensure_writable_xdg_dirs(env)
 
     profile = ensure_profile_writable(profile)
     # user-data-dir flag is baked into the command from profile.data_dir; keep

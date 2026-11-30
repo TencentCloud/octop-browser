@@ -180,3 +180,34 @@ def test_load_target_handles_wrong_shape(tmp_profiles_dir: Path) -> None:
         '{"target_id": null}', encoding="utf-8"
     )
     assert p.load_target() is None
+
+
+def test_concurrent_profile_allocations_keep_unique_port_records(
+    tmp_profiles_dir, monkeypatch
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from time import sleep
+
+    original_load = ProfileManager._load_ports
+    ready = Barrier(2)
+
+    def slow_read(manager):
+        ports = original_load(manager)
+        sleep(0.03)
+        return ports
+
+    monkeypatch.setattr(ProfileManager, "_load_ports", slow_read)
+
+    def allocate(name):
+        manager = ProfileManager(base_dir=tmp_profiles_dir)
+        ready.wait(timeout=3)
+        return manager.get_or_create(name).cdp_port
+
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        alpha, beta = threads.map(allocate, ["alpha", "beta"])
+    assert alpha != beta
+    assert original_load(ProfileManager(base_dir=tmp_profiles_dir)) == {
+        "alpha": alpha,
+        "beta": beta,
+    }

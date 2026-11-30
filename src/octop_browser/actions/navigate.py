@@ -23,7 +23,7 @@ def _metrics(action: str, start: float) -> ActionMetrics:
 
 
 async def navigate(client: CDPClient, ref_cache: RefCache, url: str) -> ToolResult:
-    """Navigate the page to a URL and wait for load."""
+    """Navigate to a URL and wait for load when opening a new document."""
     start = time.monotonic()
     ref_cache.invalidate()
     load_event: asyncio.Future[None] = asyncio.get_event_loop().create_future()
@@ -43,14 +43,15 @@ async def navigate(client: CDPClient, ref_cache: RefCache, url: str) -> ToolResu
                 error=f"Navigation failed for {url}: {error_text}",
                 metrics=_metrics("navigate", start),
             )
-        try:
-            await asyncio.wait_for(load_event, timeout=_LOAD_EVENT_TIMEOUT_SECONDS)
-        except asyncio.TimeoutError:
-            pass
+        # CDP omits loaderId for same-document navigation, which never fires load.
+        if result.get("loaderId") and not result.get("isDownload"):
+            try:
+                await asyncio.wait_for(load_event, timeout=_LOAD_EVENT_TIMEOUT_SECONDS)
+            except asyncio.TimeoutError:
+                pass
     finally:
         client.off("Page.loadEventFired", on_load)
 
-    _ = result.get("frameId", url)
     content = f"Navigated to {url}"
     return ToolResult(
         success=True, content=content, metrics=_metrics("navigate", start)
