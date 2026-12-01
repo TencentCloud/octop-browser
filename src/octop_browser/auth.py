@@ -29,7 +29,8 @@ class OriginStorage:
     """localStorage snapshot for one origin (Playwright storageState compatible)."""
 
     origin: str
-    localStorage: list[dict[str, str]] = field(default_factory=list)
+    # Field name kept as Playwright storageState-compatible key (N815).
+    localStorage: list[dict[str, str]] = field(default_factory=list)  # noqa: N815
 
 
 @dataclass
@@ -72,7 +73,9 @@ async def export_storage_state(
         resp = await client.send("Network.getAllCookies", {}, timeout=5.0)
         raw_cookies = resp.get("cookies") or []
         if origins:
-            allowed_hosts = {urlparse(o).hostname for o in origins if urlparse(o).hostname}
+            allowed_hosts = {
+                urlparse(o).hostname for o in origins if urlparse(o).hostname
+            }
             cookies = [
                 c
                 for c in raw_cookies
@@ -101,7 +104,8 @@ async def export_storage_state(
                     " try {"
                     "   for (var i = 0; i < localStorage.length; i++) {"
                     "     var k = localStorage.key(i);"
-                    "     if (k !== null) items.push({name: k, value: String(localStorage.getItem(k) || '')});"
+                    "     if (k !== null) items.push({name: k, "
+                    "value: String(localStorage.getItem(k) || '')});"
                     "   }"
                     " } catch (e) { return null; }"
                     " return {origin: location.origin, localStorage: items};"
@@ -170,7 +174,8 @@ async def import_storage_state(
                 " try {"
                 "   var kv = map[location.origin];"
                 "   if (!kv) return;"
-                "   Object.keys(kv).forEach(function(k){ localStorage.setItem(k, kv[k]); });"
+                "   Object.keys(kv).forEach(function(k){ "
+                "localStorage.setItem(k, kv[k]); });"
                 " } catch (e) {}"
                 "})(" + json.dumps(origin_map, ensure_ascii=False) + ");"
             )
@@ -181,7 +186,9 @@ async def import_storage_state(
             )
             # Also apply immediately if already on a matching origin.
             try:
-                await client.send("Runtime.evaluate", {"expression": script}, timeout=3.0)
+                await client.send(
+                    "Runtime.evaluate", {"expression": script}, timeout=3.0
+                )
             except Exception:  # noqa: BLE001  # pylint: disable=broad-except
                 pass
             origins_injected = len(origin_map)
@@ -204,7 +211,9 @@ def detect_login_wall(
         return True, f"Redirected to auth URL: {url}"
     has_password_input = False
     for el in elements or []:
-        role = getattr(el, "role", "") if not isinstance(el, dict) else el.get("role", "")
+        role = (
+            getattr(el, "role", "") if not isinstance(el, dict) else el.get("role", "")
+        )
         if role == "input:password":
             has_password_input = True
             break

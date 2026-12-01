@@ -602,7 +602,7 @@ class BrowserSession(HooksMixin):
                 dom_nodes_scanned=counts["cookies"],
                 estimated_tokens=10,
             ),
-            metadata=counts,
+            metadata=dict(counts),
         )
 
     async def health_check(self, *, timeout: float = 3.0) -> bool:

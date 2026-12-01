@@ -593,16 +593,21 @@ async def call_tool(
             else f"ERROR: {result.error}"
         )
     if action == "batch":
-        screenshot = (result.metadata or {}).get("screenshot") or {}
-        path = screenshot.get("path")
-        data = screenshot.get("base64_data")
-        mime = screenshot.get("mime_type")
-        if path:
-            text += f"\nScreenshot: {path}"
-        if data and mime in {"image/jpeg", "image/png"}:
+        screenshot_raw = (result.metadata or {}).get("screenshot")
+        screenshot: dict[str, Any] = (
+            screenshot_raw if isinstance(screenshot_raw, dict) else {}
+        )
+        screenshot_path = screenshot.get("path")
+        screenshot_data = screenshot.get("base64_data")
+        screenshot_mime = screenshot.get("mime_type")
+        if screenshot_path:
+            text += f"\nScreenshot: {screenshot_path}"
+        if screenshot_data and screenshot_mime in {"image/jpeg", "image/png"}:
             return [
                 TextContent(type="text", text=text),
-                ImageContent(type="image", data=data, mimeType=mime),
+                ImageContent(
+                    type="image", data=screenshot_data, mimeType=screenshot_mime
+                ),
             ]
     return [TextContent(type="text", text=text)]
 

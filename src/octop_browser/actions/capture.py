@@ -80,7 +80,8 @@ async def _capture_with_fallback(
         )
     except (asyncio.TimeoutError, CDPSessionError) as first_exc:
         logger.debug(
-            "Page.captureScreenshot timed out/failed (%s); attempting bringToFront retry",
+            "Page.captureScreenshot timed out/failed (%s); "
+            "attempting bringToFront retry",
             first_exc,
         )
         try:
@@ -94,7 +95,8 @@ async def _capture_with_fallback(
             )
         except Exception as retry_exc:  # noqa: BLE001  # pylint: disable=broad-except
             raise CDPSessionError(
-                f"Screenshot timed out after {timeout_s:.1f}s (hidden tab fallback failed: {retry_exc})"
+                f"Screenshot timed out after {timeout_s:.1f}s "
+                f"(hidden tab fallback failed: {retry_exc})"
             ) from first_exc
 
 
@@ -112,7 +114,10 @@ async def screenshot(
     return_base64: bool = False,
     timeout_s: float = _SCREENSHOT_TIMEOUT_S,
 ) -> ToolResult:
-    """Capture a screenshot, write it to disk, and return its path (plus optional base64)."""
+    """Capture a screenshot, write it to disk, and return its path.
+
+    Optionally includes the base64 payload in the result metadata.
+    """
     cfg = settings or _default_settings
     start = time.monotonic()
     params: dict[str, Any] = {"format": image_format}

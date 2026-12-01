@@ -155,8 +155,9 @@ class CDPClient:
 
         dialog_wait = asyncio.create_task(guard.opened_event.wait())
         try:
+            dialog_wait_typed: asyncio.Future[Any] = dialog_wait
             done, _ = await asyncio.wait(
-                {future, dialog_wait},
+                {future, dialog_wait_typed},
                 timeout=timeout,
                 return_when=asyncio.FIRST_COMPLETED,
             )

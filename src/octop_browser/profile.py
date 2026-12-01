@@ -156,7 +156,9 @@ class ProfileManager:
                 import msvcrt
 
                 lock.seek(0)
-                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+                locking = getattr(msvcrt, "locking")
+                lk_lock = getattr(msvcrt, "LK_LOCK")
+                locking(lock.fileno(), lk_lock, 1)
             else:
                 import fcntl
 

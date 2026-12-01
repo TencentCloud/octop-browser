@@ -63,6 +63,7 @@ select = ["E", "F", "I", "N", "W"]
 # Embedded JS/CSS string literals and long generated skill-doc lines that
 # cannot be wrapped without breaking the embedded code.
 "src/octop_browser/actions/interact.py" = ["E501"]
+"src/octop_browser/dom/vom.py" = ["E501"]
 "src/octop_browser/mcp_server.py" = ["E501"]
 "src/octop_browser/record/daemon.py" = ["E501"]
 "src/octop_browser/record/recorder.py" = ["E501"]
