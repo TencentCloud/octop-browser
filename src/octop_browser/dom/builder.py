@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any, Literal
 
-from octop_browser.dom.refs import RefCache
+from octop_browser.dom.refs import RefCache, RefEntry
 
 DOMLevel = Literal["minimal", "interactive", "full", "structured"]
 
@@ -227,7 +227,13 @@ class DOMBuilder:
 
         if is_interactive:
             ref = _make_ref(tag, counter)
-            self._ref_cache.store(ref, node["nodeId"])
+            self._ref_cache.store_entry(
+                RefEntry(
+                    ref=ref,
+                    node_id=node["nodeId"],
+                    backend_node_id=node.get("backendNodeId", 0),
+                )
+            )
             interactive.append(
                 {
                     "ref": ref,

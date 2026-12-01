@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
+from weakref import WeakValueDictionary
 
 from octop_browser.cdp.client import CDPSessionError
 from octop_browser.mode import BrowserMode
@@ -15,12 +17,17 @@ from octop_browser.settings import settings
 logger = logging.getLogger(__name__)
 
 _registry: dict[str, BrowserSession] = {}
+_session_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 _global_hooks: dict[str, list[Any]] = {}
 
 _KNOWN_ACTIONS = frozenset(
     [
         "navigate",
         "dom_tree",
+        "observe",
+        "batch",
+        "settle",
+        "debug_snapshot",
         "screenshot",
         "click",
         "type",
@@ -60,16 +67,22 @@ async def _get_or_create_session(
     mode: BrowserMode | None = None,
     urls: list[str] | None = None,
 ) -> BrowserSession:
-    if profile not in _registry:
-        sess = await BrowserSession.create(
-            profile=profile, headless=headless, mode=mode, urls=urls
-        )
-        _registry[profile] = sess
-    return _registry[profile]
+    async with _session_locks.setdefault(profile, asyncio.Lock()):
+        if profile not in _registry:
+            sess = await BrowserSession.create(
+                profile=profile, headless=headless, mode=mode, urls=urls
+            )
+            _registry[profile] = sess
+        return _registry[profile]
 
 
-async def _drop_session(profile: str) -> None:
-    sess = _registry.pop(profile, None)
+async def _drop_session(
+    profile: str, *, expected: BrowserSession | None = None
+) -> None:
+    async with _session_locks.setdefault(profile, asyncio.Lock()):
+        if expected is not None and _registry.get(profile) is not expected:
+            return
+        sess = _registry.pop(profile, None)
     if sess is None:
         return
     try:
@@ -129,7 +142,8 @@ async def browser_tool(
                 action,
                 f"Invalid parameters for 'close_session': {sorted(kwargs)}",
             )
-        sess = _registry.pop(profile, None)
+        async with _session_locks.setdefault(profile, asyncio.Lock()):
+            sess = _registry.pop(profile, None)
         if sess is not None:
             try:
                 await sess.close(kill=kill)
@@ -189,7 +203,7 @@ async def browser_tool(
                 action,
                 profile,
             )
-            await _drop_session(profile)
+            await _drop_session(profile, expected=sess)
             try:
                 fresh = await _get_or_create_session(
                     profile, headless=headless, mode=mode, urls=urls

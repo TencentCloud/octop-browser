@@ -1,13 +1,25 @@
+import socket
 from pathlib import Path
 
 import pytest
 
 from octop_browser.profile import ProfileManager
+from octop_browser.settings import OctopSettings
 
 
 @pytest.fixture()
 def tmp_profiles_dir(tmp_path: Path) -> Path:
     return tmp_path / "profiles"
+
+
+@pytest.fixture()
+def free_port_settings(tmp_path: Path) -> OctopSettings:
+    """Settings with an ephemeral CDP port, avoiding runner-wide port 9222."""
+    settings = OctopSettings(profiles_dir=tmp_path / "profiles")
+    with socket.socket() as listener:
+        listener.bind((settings.cdp_host, 0))
+        settings.cdp_port_start = listener.getsockname()[1]
+    return settings
 
 
 def test_get_or_create_creates_directory(tmp_profiles_dir: Path) -> None:
@@ -112,8 +124,10 @@ def test_list_profiles(tmp_profiles_dir: Path) -> None:
     assert set(names) == {"a", "b"}
 
 
-def test_delete_profile(tmp_profiles_dir: Path) -> None:
-    pm = ProfileManager(base_dir=tmp_profiles_dir)
+def test_delete_profile(
+    tmp_profiles_dir: Path, free_port_settings: OctopSettings
+) -> None:
+    pm = ProfileManager(base_dir=tmp_profiles_dir, settings=free_port_settings)
     profile = pm.get_or_create("temp")
     pm.delete("temp")
     assert not any(p.name == "temp" for p in pm.list_profiles())
@@ -180,3 +194,34 @@ def test_load_target_handles_wrong_shape(tmp_profiles_dir: Path) -> None:
         '{"target_id": null}', encoding="utf-8"
     )
     assert p.load_target() is None
+
+
+def test_concurrent_profile_allocations_keep_unique_port_records(
+    tmp_profiles_dir, monkeypatch
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from time import sleep
+
+    original_load = ProfileManager._load_ports
+    ready = Barrier(2)
+
+    def slow_read(manager):
+        ports = original_load(manager)
+        sleep(0.03)
+        return ports
+
+    monkeypatch.setattr(ProfileManager, "_load_ports", slow_read)
+
+    def allocate(name):
+        manager = ProfileManager(base_dir=tmp_profiles_dir)
+        ready.wait(timeout=3)
+        return manager.get_or_create(name).cdp_port
+
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        alpha, beta = threads.map(allocate, ["alpha", "beta"])
+    assert alpha != beta
+    assert original_load(ProfileManager(base_dir=tmp_profiles_dir)) == {
+        "alpha": alpha,
+        "beta": beta,
+    }

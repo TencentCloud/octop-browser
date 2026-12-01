@@ -8,7 +8,7 @@ from typing import Any
 
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
-from mcp.types import TextContent, Tool
+from mcp.types import ImageContent, TextContent, Tool
 
 from octop_browser.install import install_chromium_stream
 from octop_browser.record.daemon import ensure_daemon, send_request
@@ -330,6 +330,109 @@ _TOOLS = [
         },
     ),
     Tool(
+        name="browser_observe",
+        description=(
+            "Capture a Visual Object Model (VOM) snapshot of visible interactive "
+            "controls (with modal/occlusion layering and optional delta diff)."
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "delta": {"type": "boolean", "default": False},
+                "max_chars": {"type": "integer", "default": 3500},
+                "profile": {"type": "string", "default": "default"},
+            },
+        },
+    ),
+    Tool(
+        name="browser_batch",
+        description=(
+            "Execute a batch of up to 20 browser steps (navigate, click, fill, "
+            "type, press, select, scroll, hover, wait, eval_js, assert_text, "
+            "assert_url) in one call with a single final settle and VOM observation."
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "steps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 20,
+                    "items": {"type": "object", "required": ["op"]},
+                    "description": "Ordered list of action step objects.",
+                },
+                "stop_on_error": {"type": "boolean", "default": True},
+                "return_mode": {
+                    "type": "string",
+                    "enum": ["delta", "full", "none"],
+                    "default": "delta",
+                },
+                "capture_screenshot": {"type": "boolean", "default": False},
+                "fail_on_console_errors": {"type": "boolean", "default": False},
+                "fail_on_http_5xx": {"type": "boolean", "default": False},
+                "profile": {"type": "string", "default": "default"},
+            },
+            "required": ["steps"],
+        },
+    ),
+    Tool(
+        name="browser_debug_snapshot",
+        description=(
+            "Inspect captured console errors, warnings, failed HTTP requests "
+            "(4xx/5xx with status and trace IDs), and slow requests."
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "clear": {"type": "boolean", "default": False},
+                "profile": {"type": "string", "default": "default"},
+            },
+        },
+    ),
+    Tool(
+        name="browser_scroll",
+        description="Scroll the page or a specific container ref.",
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "direction": {
+                    "type": "string",
+                    "enum": ["up", "down", "left", "right"],
+                    "default": "down",
+                },
+                "amount": {"type": "integer", "default": 300},
+                "ref": {"type": "string"},
+                "profile": {"type": "string", "default": "default"},
+            },
+        },
+    ),
+    Tool(
+        name="browser_select",
+        description="Select an option in a <select> element by value or visible text.",
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "value": {"type": "string"},
+                "ref": {"type": "string"},
+                "selector": {"type": "string"},
+                "profile": {"type": "string", "default": "default"},
+            },
+            "required": ["value"],
+        },
+    ),
+    Tool(
+        name="browser_hover",
+        description="Move mouse over an element by ref.",
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "ref": {"type": "string"},
+                "profile": {"type": "string", "default": "default"},
+            },
+            "required": ["ref"],
+        },
+    ),
+    Tool(
         name="install_browser",
         description=(
             "Install a Playwright-managed Chromium binary into the standard "
@@ -349,17 +452,24 @@ _TOOLS = [
 _ACTION_MAP = {
     "browser_navigate": "navigate",
     "browser_dom_tree": "dom_tree",
+    "browser_observe": "observe",
+    "browser_batch": "batch",
+    "browser_debug_snapshot": "debug_snapshot",
     "browser_screenshot": "screenshot",
     "browser_click": "click",
     "browser_type": "type",
     "browser_eval_js": "eval_js",
     "browser_fill": "fill",
     "browser_press": "press",
+    "browser_select": "select",
+    "browser_scroll": "scroll",
+    "browser_hover": "hover",
     "browser_wait": "wait",
     "browser_new_tab": "new_tab",
     "browser_switch_tab": "switch_tab",
     "browser_close_tab": "close_tab",
     "browser_list_tabs": "list_tabs",
+    "browser_open": "list_tabs",
     "browser_close_session": "close_session",
 }
 
@@ -389,9 +499,11 @@ async def _handle_install_browser() -> list[TextContent]:
 
 
 @app.call_tool()  # type: ignore[untyped-decorator]
-async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
+async def call_tool(
+    name: str, arguments: dict[str, Any]
+) -> list[TextContent | ImageContent]:
     if name == "install_browser":
-        return await _handle_install_browser()
+        return [*await _handle_install_browser()]
     if name == "browser_record_doctor":
         data = await RecordController().doctor(
             profile=arguments.get("profile", "default")
@@ -475,7 +587,28 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
         result = await browser_tool(action=action, **arguments)
     text = result.content if isinstance(result.content, str) else str(result.content)
     if not result.success:
-        text = f"ERROR: {result.error}"
+        text = (
+            f"ERROR: {result.error}\n\n{text}"
+            if action == "batch" and text
+            else f"ERROR: {result.error}"
+        )
+    if action == "batch":
+        screenshot_raw = (result.metadata or {}).get("screenshot")
+        screenshot: dict[str, Any] = (
+            screenshot_raw if isinstance(screenshot_raw, dict) else {}
+        )
+        screenshot_path = screenshot.get("path")
+        screenshot_data = screenshot.get("base64_data")
+        screenshot_mime = screenshot.get("mime_type")
+        if screenshot_path:
+            text += f"\nScreenshot: {screenshot_path}"
+        if screenshot_data and screenshot_mime in {"image/jpeg", "image/png"}:
+            return [
+                TextContent(type="text", text=text),
+                ImageContent(
+                    type="image", data=screenshot_data, mimeType=screenshot_mime
+                ),
+            ]
     return [TextContent(type="text", text=text)]
 
 

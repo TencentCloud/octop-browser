@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
+import socket
+import tempfile
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -23,6 +29,7 @@ logger = logging.getLogger(__name__)
 # a stale ``about:blank`` tab rather than the one the user was driving.
 _TARGET_STATE_FILE = ".octop-browser-target.json"
 _PROFILE_PORTS_FILE = ".octop-browser-profiles.json"
+_PROFILE_PORTS_LOCK_FILE = ".octop-browser-profiles.lock"
 
 # Older alternate filenames, read as a fallback so an existing profile keeps
 # its port assignment and target binding instead of re-attaching to a random tab.
@@ -140,21 +147,49 @@ class ProfileManager:
                 ports[key] = value
         return ports
 
+    @contextmanager
+    def _lock_ports(self) -> Iterator[None]:
+        """Serialize port allocation and cleanup across processes."""
+        self._base_dir.mkdir(parents=True, exist_ok=True)
+        with (self._base_dir / _PROFILE_PORTS_LOCK_FILE).open("a+b") as lock:
+            if os.name == "nt":
+                import msvcrt
+
+                lock.seek(0)
+                locking = getattr(msvcrt, "locking")
+                lk_lock = getattr(msvcrt, "LK_LOCK")
+                locking(lock.fileno(), lk_lock, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            # Closing the descriptor releases the lock on both platforms.
+            yield
+
     def _save_ports(self, ports: dict[str, int]) -> None:
-        path = self._ports_path
+        temp_path: Path | None = None
         try:
-            self._base_dir.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(ports, sort_keys=True), encoding="utf-8")
-        except OSError as exc:
-            logger.debug("Could not write %s: %s", path, exc)
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=self._base_dir, delete=False
+            ) as temp:
+                temp_path = Path(temp.name)
+                json.dump(ports, temp, sort_keys=True)
+            temp_path.replace(self._ports_path)
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
 
     def _assign_port(self, name: str) -> int:
         ports = self._load_ports()
         existing = ports.get(name)
         if existing is not None:
+            if any(other != name and port == existing for other, port in ports.items()):
+                raise RuntimeError(
+                    f"CDP port {existing} is assigned to multiple browser profiles"
+                )
             return existing
 
-        used_ports = set(ports.values()) | {p.cdp_port for p in self._profiles.values()}
+        used_ports = set(ports.values())
         port = self._settings.cdp_port_start
         while port in used_ports:
             port += 1
@@ -164,27 +199,128 @@ class ProfileManager:
 
     def get_or_create(self, name: str) -> Profile:
         """Return an existing profile or create a new one."""
-        if name in self._profiles:
-            return self._profiles[name]
-        data_dir = self._base_dir / name
-        data_dir.mkdir(parents=True, exist_ok=True)
-        port = self._assign_port(name)
-        profile = Profile(name=name, data_dir=data_dir, cdp_port=port)
-        self._profiles[name] = profile
-        return profile
+        with self._lock_ports():
+            data_dir = self._base_dir / name
+            data_dir.mkdir(parents=True, exist_ok=True)
+            port = self._assign_port(name)
+            profile = self._profiles.get(name)
+            if profile is None or profile.cdp_port != port:
+                profile = Profile(name=name, data_dir=data_dir, cdp_port=port)
+                self._profiles[name] = profile
+            return profile
 
     def list_profiles(self) -> list[Profile]:
         """Return all known profiles."""
         return list(self._profiles.values())
 
+    def _port_is_free(self, port: int | None) -> bool:
+        if port is None:
+            return True
+        try:
+            with socket.create_connection(
+                (self._settings.cdp_host, port), timeout=0.15
+            ):
+                return False
+        except ConnectionRefusedError:
+            return True
+        except OSError as exc:
+            logger.debug("Cannot confirm CDP port %d is free: %s", port, exc)
+            return False
+
+    @staticmethod
+    def _remove_profile_dir(data_dir: Path) -> bool:
+        try:
+            shutil.rmtree(data_dir)
+        except FileNotFoundError:
+            return not data_dir.exists()
+        except OSError as exc:
+            logger.debug("Could not remove browser profile %s: %s", data_dir, exc)
+            return False
+        return not data_dir.exists()
+
     def delete(self, name: str) -> None:
-        """Remove a profile and its data directory."""
-        if name not in self._profiles:
-            return
-        profile = self._profiles.pop(name)
-        ports = self._load_ports()
-        if name in ports:
-            ports.pop(name, None)
-            self._save_ports(ports)
-        if profile.data_dir.exists():
-            shutil.rmtree(profile.data_dir)
+        """Remove an inactive profile and release its port after deletion succeeds."""
+        if (
+            not name
+            or name in {".", ".."}
+            or "/" in name
+            or "\\" in name
+            or Path(name).drive
+        ):
+            raise ValueError("Browser profile name must be a single path segment")
+        with self._lock_ports():
+            profile = self._profiles.get(name)
+            data_dir = (
+                profile.data_dir if profile is not None else self._base_dir / name
+            )
+            ports = self._load_ports()
+            port = ports.get(name, profile.cdp_port if profile is not None else None)
+            if not self._port_is_free(port) or not self._remove_profile_dir(data_dir):
+                return
+            self._profiles.pop(name, None)
+            if ports.pop(name, None) is not None:
+                self._save_ports(ports)
+
+    def prune_stale(
+        self,
+        *,
+        max_age_hours: float = 24.0,
+        keep_names: set[str] | None = None,
+        prefix: str = "wally-",
+    ) -> int:
+        """Remove old inactive profile directories and reclaim their CDP ports.
+
+        Never touches profiles listed in ``keep_names``. Returns the number of
+        profiles reclaimed.
+        """
+        if not self._base_dir.is_dir():
+            return 0
+        with self._lock_ports():
+            keep = set(keep_names or ())
+            cutoff = time.time() - max(max_age_hours, 0.0) * 3600.0
+            ports = self._load_ports()
+            ports_changed = False
+            reclaimed = 0
+
+            for child in list(self._base_dir.iterdir()):
+                if not child.is_dir():
+                    continue
+                name = child.name
+                if prefix and not name.startswith(prefix):
+                    continue
+                if name in keep:
+                    continue
+                try:
+                    mtime = child.stat().st_mtime
+                except OSError:
+                    continue
+                if mtime > cutoff:
+                    continue
+                profile = self._profiles.get(name)
+                port = ports.get(
+                    name, profile.cdp_port if profile is not None else None
+                )
+                if not self._port_is_free(port) or not self._remove_profile_dir(child):
+                    continue
+                self._profiles.pop(name, None)
+                if name in ports:
+                    ports.pop(name, None)
+                    ports_changed = True
+                reclaimed += 1
+
+            # Also clean orphan port entries whose directories no longer exist.
+            for name in list(ports):
+                if prefix and not name.startswith(prefix):
+                    continue
+                if name in keep:
+                    continue
+                if not (self._base_dir / name).exists() and self._port_is_free(
+                    ports[name]
+                ):
+                    self._profiles.pop(name, None)
+                    ports.pop(name, None)
+                    ports_changed = True
+
+            if ports_changed:
+                self._save_ports(ports)
+            return reclaimed

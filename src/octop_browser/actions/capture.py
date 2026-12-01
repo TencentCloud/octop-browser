@@ -1,40 +1,14 @@
-"""Screenshot capture action.
-
-Writes a PNG file to disk and returns its path. We deliberately do **not**
-return the raw base64 payload to callers — base64 strings are large and
-costly to push through agent toolchains, and the file path is what
-downstream renderers (file_preview, dashboards, MCP clients) need anyway.
-
-Output location precedence:
-
-1. Explicit ``path=`` argument (absolute → as-is, relative → under
-   ``settings.screenshots_dir``)
-2. ``settings.screenshots_dir / octop-<timestamp_ms>.png``
-
-Optional flags:
-
-- ``full_page=True`` — capture the entire scrollable page using
-  ``Page.getLayoutMetrics().cssContentSize`` to size the clip rectangle.
-  **Use sparingly.** Real-world pages scroll for many screens (10+ viewports
-  is typical), so ``full_page`` PNGs are huge and rarely useful for agents
-  trying to locate one element — prefer the viewport default plus targeted
-  scrolling. ``full_page`` is appropriate only when the caller explicitly
-  needs a single-image archival/regression capture.
-- ``element_ref="..."`` — clip to one element's bounding box. Mutually
-  exclusive with ``full_page`` (element_ref wins to keep behavior
-  predictable).
-
-The action also enriches ``ToolResult.metadata`` with the page ``url`` and
-``title`` so the caller can surface them without an extra ``Runtime.evaluate``.
-"""
+"""Screenshot capture action with bounded anti-hang timeout & multimodal option."""
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
+import logging
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from octop_browser.cdp.client import CDPClient, CDPSessionError
 from octop_browser.dom.refs import RefCache
@@ -42,10 +16,16 @@ from octop_browser.models import ActionMetrics, ToolResult
 from octop_browser.settings import OctopSettings
 from octop_browser.settings import settings as _default_settings
 
+logger = logging.getLogger(__name__)
+
+_SCREENSHOT_TIMEOUT_S = 5.0
+
 
 def _resolve_path(
     path: str | Path | None,
     cfg: OctopSettings,
+    *,
+    ext: str = "png",
 ) -> Path:
     """Compute the destination path for a screenshot."""
     base = Path(cfg.screenshots_dir)
@@ -56,14 +36,11 @@ def _resolve_path(
         candidate.parent.mkdir(parents=True, exist_ok=True)
         return candidate
     base.mkdir(parents=True, exist_ok=True)
-    return base / f"octop-{int(time.time() * 1000)}.png"
+    return base / f"octop-{int(time.time() * 1000)}.{ext}"
 
 
 async def _page_context(client: CDPClient) -> dict[str, str]:
-    """Return ``{"url": ..., "title": ...}`` via a single Runtime.evaluate.
-
-    Failures are non-fatal — we just return empty strings.
-    """
+    """Return ``{"url": ..., "title": ...}`` via a single Runtime.evaluate."""
     try:
         info = await client.send(
             "Runtime.evaluate",
@@ -84,6 +61,45 @@ async def _page_context(client: CDPClient) -> dict[str, str]:
         return {"url": "", "title": ""}
 
 
+async def _capture_with_fallback(
+    client: CDPClient,
+    params: dict[str, Any],
+    *,
+    timeout_s: float = _SCREENSHOT_TIMEOUT_S,
+) -> dict[str, Any]:
+    """Run ``Page.captureScreenshot`` with a bounded timeout and hidden-tab fallback.
+
+    Linux headless Chrome can hang on ``Page.captureScreenshot`` for background
+    tabs. If the first attempt times out, bring the target to front and retry
+    once so the session never stalls indefinitely.
+    """
+    try:
+        return await asyncio.wait_for(
+            client.send("Page.captureScreenshot", params),
+            timeout=timeout_s,
+        )
+    except (asyncio.TimeoutError, CDPSessionError) as first_exc:
+        logger.debug(
+            "Page.captureScreenshot timed out/failed (%s); "
+            "attempting bringToFront retry",
+            first_exc,
+        )
+        try:
+            await asyncio.wait_for(
+                client.send("Page.bringToFront", {}),
+                timeout=2.0,
+            )
+            return await asyncio.wait_for(
+                client.send("Page.captureScreenshot", params),
+                timeout=timeout_s,
+            )
+        except Exception as retry_exc:  # noqa: BLE001  # pylint: disable=broad-except
+            raise CDPSessionError(
+                f"Screenshot timed out after {timeout_s:.1f}s "
+                f"(hidden tab fallback failed: {retry_exc})"
+            ) from first_exc
+
+
 async def screenshot(
     client: CDPClient,
     ref_cache: RefCache,
@@ -92,48 +108,38 @@ async def screenshot(
     full_page: bool = False,
     path: str | Path | None = None,
     settings: OctopSettings | None = None,
+    *,
+    image_format: Literal["png", "jpeg"] = "png",
+    quality: int = 80,
+    return_base64: bool = False,
+    timeout_s: float = _SCREENSHOT_TIMEOUT_S,
 ) -> ToolResult:
     """Capture a screenshot, write it to disk, and return its path.
 
-    Args:
-        client: Connected CDP client for the active page.
-        ref_cache: Ref cache for ``element_ref`` lookup.
-        crop: Reserved for future use; currently has no independent effect.
-        element_ref: If set, crop to the bounding box of this element ref.
-            Takes precedence over ``full_page``.
-        full_page: If True (and ``element_ref`` is unset), capture the full
-            scrollable page, not just the visible viewport. **Default False
-            — almost always leave it that way.** Modern landing pages
-            routinely scroll for 10+ viewports; a ``full_page`` PNG is
-            then several MB of mostly-empty visual noise that drowns
-            agents in tokens. Reserve ``full_page=True`` for archival /
-            visual-regression captures where a single image is the
-            explicit deliverable.
-        path: Optional output path. Absolute paths used verbatim; relative
-            paths resolve under ``settings.screenshots_dir``.
-        settings: :class:`OctopSettings` override. Defaults to the module
-            singleton (env-driven).
-
-    Returns:
-        :class:`ToolResult` whose ``content`` is the absolute path string of
-        the saved PNG. ``metadata`` carries ``{"url", "title", "full_page",
-        "width", "height", "size_kb", "path"}`` so callers can render context
-        without a follow-up CDP call.
+    Optionally includes the base64 payload in the result metadata.
     """
     cfg = settings or _default_settings
     start = time.monotonic()
-    params: dict[str, Any] = {"format": "png"}
+    params: dict[str, Any] = {"format": image_format}
+    if image_format == "jpeg":
+        params["quality"] = max(10, min(int(quality), 100))
 
     width = 0
     height = 0
 
     if element_ref is not None:
-        node_id = ref_cache.lookup(element_ref)
-        if node_id is None:
-            raise CDPSessionError(
-                f"Ref '{element_ref}' not found. Call dom_tree() first."
-            )
-        box = await client.send("DOM.getBoxModel", {"nodeId": node_id})
+        entry = ref_cache.lookup_entry(element_ref)
+        node_params: dict[str, int]
+        if entry is not None and entry.backend_node_id > 0:
+            node_params = {"backendNodeId": entry.backend_node_id}
+        else:
+            node_id = ref_cache.lookup(element_ref)
+            if node_id is None:
+                raise CDPSessionError(
+                    f"Ref '{element_ref}' not found. Call dom_tree() first."
+                )
+            node_params = {"nodeId": node_id}
+        box = await client.send("DOM.getBoxModel", node_params)
         model = box.get("model", {})
         content_pts = model.get("content", [0, 0, 100, 0, 100, 100, 0, 100])
         x = min(content_pts[0::2])
@@ -148,12 +154,7 @@ async def screenshot(
             "scale": 1,
         }
     elif full_page:
-        # Use CSS content size so the clip captures the full scrollable page,
-        # not just the current viewport. ``captureBeyondViewport`` lets Chrome
-        # render outside the visible area into the PNG.
         metrics = await client.send("Page.getLayoutMetrics", {})
-        # Newer CDP exposes cssContentSize / cssVisualViewport; fall back to
-        # the older snake-cased fields if needed.
         css = metrics.get("cssContentSize") or metrics.get("contentSize") or {}
         width = int(css.get("width", 0)) or 0
         height = int(css.get("height", 0)) or 0
@@ -167,7 +168,7 @@ async def screenshot(
             }
             params["captureBeyondViewport"] = True
 
-    result = await client.send("Page.captureScreenshot", params)
+    result = await _capture_with_fallback(client, params, timeout_s=timeout_s)
     raw_b64: str = result.get("data", "")
     if not raw_b64:
         return ToolResult(
@@ -183,12 +184,10 @@ async def screenshot(
         )
 
     img_bytes = base64.b64decode(raw_b64)
-    target = _resolve_path(path, cfg)
+    ext = "jpg" if image_format == "jpeg" else "png"
+    target = _resolve_path(path, cfg, ext=ext)
     target.write_bytes(img_bytes)
 
-    # Default (viewport) capture leaves width/height at 0 above. Try to fill
-    # them in from the visual viewport so callers can render a meaningful
-    # size badge without a follow-up CDP call. Failures are non-fatal.
     if width == 0 and height == 0:
         try:
             metrics_resp = await client.send("Page.getLayoutMetrics", {})
@@ -212,7 +211,10 @@ async def screenshot(
         "width": width,
         "height": height,
         "size_kb": len(img_bytes) // 1024,
+        "mime_type": "image/jpeg" if image_format == "jpeg" else "image/png",
     }
+    if return_base64:
+        metadata["base64_data"] = raw_b64
 
     return ToolResult(
         success=True,
