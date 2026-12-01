@@ -7,13 +7,18 @@
 
 ## [Unreleased]
 
-### 修复
+## [1.0.1] - 2026-12-01
 
-- Linux arm64 上无法识别 Playwright 已下载的 Chromium：Playwright 没有官方 Linux arm64 构建，会下载非官方回退包（日志中的 `downloading fallback build for ubuntu24.04-arm64`），其平台目录为 `chrome-linux-arm64/`，而 `_playwright_exe_candidates` 只探测 `chrome-linux64/` 与 `chrome-linux/`，导致 `find_chrome()` 返回 `None`、`verify_chromium()` 报 “Chromium binary not found”，安装流程反复重下（二进制其实已完整落盘且可运行）。现补入 `chrome-linux-arm64/`，排在 `chrome-linux64/` 之后、`chrome-linux/` 之前。
-- 新增按目录名匹配的兜底探测（Linux `chrome-linux*`、Windows `chrome-win*`、macOS `chrome-mac*`）：Playwright 的目录名随其实际下载的构建而变，未硬编码的新布局也能被发现。
+### 新增
+- 增强截图与交互操作稳定性：截图支持 JPEG 格式、质量参数、base64 返回与超时重试/隐藏标签页回退；点击新增遮挡检测与自动滚动重定位；填充文本改用 JS 快速全选清空；按键支持方向键、空格与 Enter 完整键码；导航在缺少加载事件时不再空等；CDP 客户端新增连接状态、崩溃标记与对话框守卫。
+- 引入批量执行、StorageState 导入导出、登录墙检测、调试收集器、WAL 意图账本与页面稳定等待器等 v2 引擎能力。
+
+### 修复
+- Linux arm64 上无法识别 Playwright 已下载的 Chromium：补齐 `chrome-linux-arm64/` 布局，并按目录名通配探测（Linux `chrome-linux*`、Windows `chrome-win*`、macOS `chrome-mac*`）未来可能出现的新布局，避免安装流程在二进制已落盘的情况下反复重下。
+- 修复 CI 流水线的 lint / 类型检查 / 测试失败：拆分超长行、处理类型注解、移除与 develop 重复的测试。
+- 修复 profile 删除/回收测试在 CDP 默认端口被占用时的稳定性：改用临时空闲端口。
 
 ### 变更
-
 - 对齐 Octop：引入 `develop` 集成分支策略；禁止直推 `main`/`develop`；发版后由 `sync-main-to-develop.yml` 同步；新增 `/publish` skill（发版同步 CHANGELOG / README）。
 - 改进 CLI 帮助信息：新增 `--version`、顶层使用示例和子命令帮助提示，并明确 `install-browser` 中 Playwright 仅用于 Chromium 下载引导。
 
