@@ -7,7 +7,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "octop-browser"
-version = "1.0.0"
+version = "1.0.1"
 description = "AI-friendly browser automation via CDP with profile-based login persistence"
 readme = "README.md"
 license = { text = "MIT" }
