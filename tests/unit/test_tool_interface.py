@@ -24,6 +24,15 @@ async def test_browser_tool_unknown_action():
     assert "Unknown action" in (result.error or "")
 
 
+async def test_browser_tool_keeps_auth_state_out_of_agent_actions():
+    with patch("octop_browser.tool_interface._get_or_create_session") as mock_get:
+        for action in ("export_auth_state", "import_auth_state"):
+            result = await browser_tool(action=action)
+            assert not result.success
+            assert result.metadata is None
+        mock_get.assert_not_called()
+
+
 async def test_browser_tool_missing_required_param():
     # navigate requires url; omitting it should return error
     with patch("octop_browser.tool_interface._get_or_create_session") as mock_get:
@@ -777,3 +786,32 @@ async def test_close_session_kill_pops_registry_before_close():
     assert result.success is True
     assert events == ["close:True"]
     assert profile not in tool_interface_mod._registry
+
+
+async def test_first_requests_share_one_session(monkeypatch):
+    import asyncio
+
+    from octop_browser import tool_interface
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def create(**kwargs):
+        started.set()
+        await release.wait()
+        return SimpleNamespace()
+
+    factory = AsyncMock(side_effect=create)
+    monkeypatch.setattr(tool_interface.BrowserSession, "create", factory)
+    monkeypatch.setattr(tool_interface, "_registry", {})
+    first = asyncio.create_task(tool_interface._get_or_create_session("concurrent"))
+    await started.wait()
+    second = asyncio.create_task(tool_interface._get_or_create_session("concurrent"))
+    await asyncio.sleep(0)
+    release.set()
+
+    first_result, second_result = await asyncio.wait_for(
+        asyncio.gather(first, second), timeout=2
+    )
+    assert first_result is second_result
+    factory.assert_awaited_once()

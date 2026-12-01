@@ -47,7 +47,7 @@ class LoadDuringNavigateClient:
                 "load listener must be registered before Page.navigate"
             )
             callback({})
-            return {"frameId": "F"}
+            return {"frameId": "F", "loaderId": "L"}
         raise AssertionError(f"unexpected CDP method {method}")
 
     def on(self, event: str, callback):
@@ -93,7 +93,7 @@ async def test_navigate_registers_load_listener_before_page_navigate() -> None:
 async def test_navigate_does_not_wait_thirty_seconds_when_load_event_is_missing(
     monkeypatch,
 ) -> None:
-    client = FakeClient({"frameId": "F"})
+    client = FakeClient({"frameId": "F", "loaderId": "L"})
     ref_cache = FakeRefCache()
     observed_timeout: float | None = None
 

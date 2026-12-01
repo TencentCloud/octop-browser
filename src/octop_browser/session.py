@@ -6,16 +6,23 @@ import asyncio
 import json
 import logging
 import time
-from typing import Any
+from typing import Any, Literal
 
 import aiohttp
 
+from octop_browser import auth as auth_mod
+from octop_browser.actions import batch as batch_actions
 from octop_browser.actions import capture, interact, js_eval
 from octop_browser.actions import navigate as nav_actions
 from octop_browser.cdp.client import CDPClient
+from octop_browser.cdp.debug import DebugCollector
+from octop_browser.cdp.dialog import DialogGuard
+from octop_browser.cdp.intent_wal import IntentWal
 from octop_browser.cdp.launcher import get_page_ws_url, launch_or_attach
+from octop_browser.cdp.settle import PageSettler
 from octop_browser.dom.builder import DOMBuilder, DOMLevel
 from octop_browser.dom.refs import RefCache
+from octop_browser.dom.vom import VOMTracker
 from octop_browser.hooks import HooksMixin
 from octop_browser.idle import BrowserIdleController, idle_controller_for
 from octop_browser.mode import BrowserMode, normalize_mode, resolve_headless
@@ -33,7 +40,9 @@ _REUSABLE_BLANK_URLS = {"about:blank", "chrome://newtab/", "chrome://newtab"}
 class _InternalCDPSession:
     """Low-level CDP session: owns a CDPClient and RefCache for one page."""
 
-    def __init__(self, profile: Profile, cfg: OctopSettings) -> None:
+    def __init__(
+        self, profile: Profile, cfg: OctopSettings, *, auto_handle_dialogs: bool = False
+    ) -> None:
         self._profile = profile
         self._cfg = cfg
         self._idle_controller: BrowserIdleController | None = idle_controller_for(
@@ -44,7 +53,40 @@ class _InternalCDPSession:
             activity_tracker=self._idle_controller,
         )
         self._ref_cache = RefCache()
+        self._dialog_guard = DialogGuard(
+            auto_handle=auto_handle_dialogs, default_accept=False
+        )
+        self._settler = PageSettler()
+        self._debug = DebugCollector()
+        self._vom = VOMTracker()
+        self._intent_wal = IntentWal()
         self._connected = False
+        self._headless = False
+
+    def _invalidate_document(self) -> None:
+        self._ref_cache.invalidate()
+        self._vom.reset()
+
+    def _on_document_updated(self, _params: dict[str, Any]) -> None:
+        self._invalidate_document()
+
+    async def _attach_v2_hooks(self) -> None:
+        """Enable optional v2 CDP domains and attach dialog/settle/debug listeners."""
+        self._dialog_guard.attach(self._client)
+        self._client.attach_dialog_guard(self._dialog_guard)
+        self._settler.attach(self._client)
+        self._debug.attach(self._client)
+        self._client.on("DOM.documentUpdated", self._on_document_updated)
+        domains = ("Network", "Log", "Accessibility")
+        results = await asyncio.gather(
+            *(self._client.enable_domain(domain) for domain in domains),
+            return_exceptions=True,
+        )
+        for domain, result in zip(domains, results, strict=True):
+            if isinstance(result, Exception):
+                logger.debug(
+                    "Optional CDP domain %s enable skipped: %s", domain, result
+                )
 
     async def connect(self, headless: bool = False) -> None:
         """Launch/attach Chrome and connect CDP to the active page.
@@ -52,6 +94,7 @@ class _InternalCDPSession:
         If ``BROWSER_USE_CDP_WS_URL`` is set (or ``cfg.cdp_ws_url`` is provided),
         skip the launcher and connect directly to that WebSocket address.
         """
+        self._headless = headless
         if self._cfg.cdp_ws_url:
             ws_url = self._cfg.cdp_ws_url
             logger.debug("Direct CDP connect to %s", ws_url)
@@ -64,6 +107,7 @@ class _InternalCDPSession:
         await self._client.enable_domain("Page")
         await self._client.enable_domain("DOM")
         await self._client.enable_domain("Runtime")
+        await self._attach_v2_hooks()
         # Note: the "Input" domain has no .enable method in CDP — input events
         # are dispatched directly via Input.dispatch* commands without enabling.
         await self._apply_viewport()
@@ -138,16 +182,22 @@ class _InternalCDPSession:
             timeout=self._cfg.cdp_timeout,
             activity_tracker=self._idle_controller,
         )
-        self._ref_cache.invalidate()
+        self._invalidate_document()
         await self._client.connect(str(match["webSocketDebuggerUrl"]))
         await self._client.enable_domain("Page")
         await self._client.enable_domain("DOM")
         await self._client.enable_domain("Runtime")
+        await self._attach_v2_hooks()
         await self._apply_viewport()
         self._profile.save_target(target_id)
 
     async def close(self, *, kill: bool = False) -> None:
+        self._dialog_guard.detach()
+        self._settler.detach()
+        self._debug.detach()
+        self._client.off("DOM.documentUpdated", self._on_document_updated)
         await self._client.close()
+        self._invalidate_document()
         self._connected = False
         if kill:
             if self._idle_controller is not None:
@@ -169,6 +219,26 @@ class _InternalCDPSession:
     @property
     def ref_cache(self) -> RefCache:
         return self._ref_cache
+
+    @property
+    def dialog_guard(self) -> DialogGuard:
+        return self._dialog_guard
+
+    @property
+    def settler(self) -> PageSettler:
+        return self._settler
+
+    @property
+    def debug(self) -> DebugCollector:
+        return self._debug
+
+    @property
+    def vom(self) -> VOMTracker:
+        return self._vom
+
+    @property
+    def intent_wal(self) -> IntentWal:
+        return self._intent_wal
 
 
 class BrowserSession(HooksMixin):
@@ -204,6 +274,8 @@ class BrowserSession(HooksMixin):
         urls: list[str] | None = None,
         profile_manager: ProfileManager | None = None,
         settings: OctopSettings | None = None,
+        *,
+        auto_handle_dialogs: bool = False,
     ) -> "BrowserSession":
         """Create a new BrowserSession, launching or re-attaching Chrome.
 
@@ -222,6 +294,8 @@ class BrowserSession(HooksMixin):
                 non-default base directories).
             settings: :class:`OctopSettings` instance. Defaults to the module-level
                 singleton which reads from environment variables.
+            auto_handle_dialogs: Opt into dismissing alerts, confirms and prompts
+                and accepting beforeunload prompts in unattended sessions.
         """
         cfg = settings or _default_settings
         pm = profile_manager or _default_profile_manager
@@ -233,7 +307,7 @@ class BrowserSession(HooksMixin):
         else:
             effective_mode = normalize_mode(mode) if mode else cfg.browser_mode
             is_headless = resolve_headless(effective_mode)
-        internal = _InternalCDPSession(p, cfg)
+        internal = _InternalCDPSession(p, cfg, auto_handle_dialogs=auto_handle_dialogs)
         await internal.connect(headless=is_headless)
         session = cls(internal, profile)
 
@@ -264,7 +338,9 @@ class BrowserSession(HooksMixin):
             "before_action", {"action": "navigate", "params": {"url": url}}
         )
         result = await nav_actions.navigate(
-            self._internal.client, self._internal.ref_cache, url
+            self._internal.client,
+            self._internal.ref_cache,
+            url,
         )
         await self._record(result)
         return result
@@ -272,7 +348,8 @@ class BrowserSession(HooksMixin):
     async def go_back(self) -> ToolResult:
         await self._fire("before_action", {"action": "go_back", "params": {}})
         result = await nav_actions.go_back(
-            self._internal.client, self._internal.ref_cache
+            self._internal.client,
+            self._internal.ref_cache,
         )
         await self._record(result)
         return result
@@ -280,7 +357,8 @@ class BrowserSession(HooksMixin):
     async def go_forward(self) -> ToolResult:
         await self._fire("before_action", {"action": "go_forward", "params": {}})
         result = await nav_actions.go_forward(
-            self._internal.client, self._internal.ref_cache
+            self._internal.client,
+            self._internal.ref_cache,
         )
         await self._record(result)
         return result
@@ -288,7 +366,8 @@ class BrowserSession(HooksMixin):
     async def reload(self) -> ToolResult:
         await self._fire("before_action", {"action": "reload", "params": {}})
         result = await nav_actions.reload(
-            self._internal.client, self._internal.ref_cache
+            self._internal.client,
+            self._internal.ref_cache,
         )
         await self._record(result)
         return result
@@ -328,7 +407,7 @@ class BrowserSession(HooksMixin):
             metrics = ActionMetrics(
                 action="dom_tree",
                 duration_ms=int((time.monotonic() - start) * 1000),
-                dom_nodes_scanned=0,
+                dom_nodes_scanned=len(self._internal.ref_cache.all_refs()),
                 estimated_tokens=tokens,
             )
             result = ToolResult(success=True, content=content, metrics=metrics)
@@ -345,17 +424,240 @@ class BrowserSession(HooksMixin):
         await self._record(result)
         return result
 
+    async def observe(
+        self,
+        *,
+        delta: bool = False,
+        max_chars: int = 3500,
+        include_occluded: bool = False,
+    ) -> ToolResult:
+        """Capture a VOM snapshot (visible controls, modal layering, optional delta)."""
+        start = time.monotonic()
+        await self._fire(
+            "before_action",
+            {"action": "observe", "params": {"delta": delta, "max_chars": max_chars}},
+        )
+        try:
+            snap = await self._internal.vom.capture(
+                self._internal.client,
+                self._internal.ref_cache,
+                delta=delta,
+                max_chars=max_chars,
+                include_occluded=include_occluded,
+            )
+            metrics = ActionMetrics(
+                action="observe",
+                duration_ms=int((time.monotonic() - start) * 1000),
+                dom_nodes_scanned=len(snap.elements),
+                estimated_tokens=len(snap.text) // 4,
+            )
+            result = ToolResult(
+                success=True,
+                content=snap.text,
+                metrics=metrics,
+                metadata={
+                    "url": snap.url,
+                    "title": snap.title,
+                    "kind": snap.kind,
+                    "digest": snap.digest,
+                    "has_modal": snap.has_modal,
+                    "element_count": len(snap.elements),
+                    "scroll_y": snap.scroll_y,
+                    "max_scroll_y": snap.max_scroll_y,
+                    "truncated": snap.truncated,
+                    "body_text": snap.body_text,
+                },
+            )
+        except Exception as exc:  # pylint: disable=broad-except
+            result = ToolResult(
+                success=False,
+                content="",
+                error=str(exc),
+                metrics=ActionMetrics(
+                    action="observe",
+                    duration_ms=int((time.monotonic() - start) * 1000),
+                    dom_nodes_scanned=0,
+                    estimated_tokens=0,
+                ),
+            )
+        await self._record(result)
+        return result
+
+    async def settle(self, *, quiet_ms: int = 80, cap_ms: int = 3000) -> ToolResult:
+        """Wait for DOM mutations and active XHR/Fetch requests to settle."""
+        start = time.monotonic()
+        res = await self._internal.settler.settle(quiet_ms=quiet_ms, cap_ms=cap_ms)
+        return ToolResult(
+            success=True,
+            content=(
+                f"Settled={res.settled} in {res.elapsed_ms}ms "
+                f"(pending_requests={res.pending_requests}, mutations={res.mutations})"
+            ),
+            metrics=ActionMetrics(
+                action="settle",
+                duration_ms=int((time.monotonic() - start) * 1000),
+                dom_nodes_scanned=0,
+                estimated_tokens=10,
+            ),
+            metadata={
+                "settled": res.settled,
+                "elapsed_ms": res.elapsed_ms,
+                "pending_requests": res.pending_requests,
+                "mutations": res.mutations,
+            },
+        )
+
+    async def batch(
+        self,
+        steps: list[dict[str, Any]],
+        *,
+        stop_on_error: bool = True,
+        return_mode: Literal["delta", "full", "none"] = "delta",
+        capture_screenshot: bool = False,
+        timeout_s: float = 30.0,
+        fail_on_console_errors: bool = False,
+        fail_on_http_5xx: bool = False,
+    ) -> ToolResult:
+        """Execute up to 20 browser steps in one turn with a single final settle + VOM."""
+        await self._fire(
+            "before_action",
+            {"action": "batch", "params": {"step_count": len(steps)}},
+        )
+        result = await batch_actions.batch_execute(
+            self,
+            steps,
+            stop_on_error=stop_on_error,
+            return_mode=return_mode,
+            capture_screenshot=capture_screenshot,
+            timeout_s=timeout_s,
+            fail_on_console_errors=fail_on_console_errors,
+            fail_on_http_5xx=fail_on_http_5xx,
+        )
+        await self._record(result)
+        return result
+
+    async def debug_snapshot(
+        self, *, since: float = 0.0, clear: bool = False
+    ) -> ToolResult:
+        """Return captured console errors/warnings and failed/slow network requests."""
+        start = time.monotonic()
+        snap = self._internal.debug.snapshot(since=since, clear=clear)
+        data = snap.to_dict()
+        data["dialogs"] = [
+            {
+                "type": d.dialog_type,
+                "message": d.message,
+                "handled": d.handled,
+                "accepted": d.accepted,
+            }
+            for d in self._internal.dialog_guard.history(since=since)
+        ]
+        content = json.dumps(data, ensure_ascii=False, indent=2)
+        return ToolResult(
+            success=True,
+            content=content,
+            metrics=ActionMetrics(
+                action="debug_snapshot",
+                duration_ms=int((time.monotonic() - start) * 1000),
+                dom_nodes_scanned=snap.total_requests,
+                estimated_tokens=len(content) // 4,
+            ),
+            metadata=data,
+        )
+
+    async def export_auth_state(
+        self, *, origins: list[str] | None = None
+    ) -> ToolResult:
+        """Export portable StorageState (cookies + localStorage) from the active session."""
+        start = time.monotonic()
+        state = await auth_mod.export_storage_state(
+            self._internal.client, origins=origins
+        )
+        data = state.to_dict()
+        return ToolResult(
+            success=True,
+            content=f"Exported {len(state.cookies)} cookie(s), {len(state.origins)} origin(s)",
+            metrics=ActionMetrics(
+                action="export_auth_state",
+                duration_ms=int((time.monotonic() - start) * 1000),
+                dom_nodes_scanned=len(state.cookies),
+                estimated_tokens=10,
+            ),
+            metadata={"storage_state": data},
+        )
+
+    async def import_auth_state(self, state: dict[str, Any]) -> ToolResult:
+        """Inject portable StorageState (cookies + localStorage) into the active session."""
+        start = time.monotonic()
+        counts = await auth_mod.import_storage_state(self._internal.client, state)
+        return ToolResult(
+            success=True,
+            content=(
+                f"Imported {counts['cookies']} cookie(s) and "
+                f"{counts['origins']} origin localStorage map(s)"
+            ),
+            metrics=ActionMetrics(
+                action="import_auth_state",
+                duration_ms=int((time.monotonic() - start) * 1000),
+                dom_nodes_scanned=counts["cookies"],
+                estimated_tokens=10,
+            ),
+            metadata=dict(counts),
+        )
+
+    async def health_check(self, *, timeout: float = 3.0) -> bool:
+        """Fast CDP liveness check."""
+        return await self._internal.client.health_check(timeout=timeout)
+
+    async def hard_reset(
+        self,
+        *,
+        restore_auth_state: dict[str, Any] | None = None,
+        restore_url: str | None = None,
+    ) -> ToolResult:
+        """Kill a frozen/crashed Chromium instance, relaunch cleanly, and restore state."""
+        start = time.monotonic()
+        headless = self._internal._headless
+        await self._internal.close(kill=True)
+        self._internal._debug.clear()
+        self._internal._client = CDPClient(
+            timeout=self._internal._cfg.cdp_timeout,
+            activity_tracker=self._internal._idle_controller,
+        )
+        await self._internal.connect(headless=headless)
+        if restore_auth_state:
+            await self.import_auth_state(restore_auth_state)
+        if restore_url:
+            await self.navigate(restore_url)
+        return ToolResult(
+            success=True,
+            content="Browser hard-reset completed",
+            metrics=ActionMetrics(
+                action="hard_reset",
+                duration_ms=int((time.monotonic() - start) * 1000),
+                dom_nodes_scanned=0,
+                estimated_tokens=10,
+            ),
+        )
+
+    def reconcile_intent(self) -> int:
+        """Confirm pending commits have been checked before permitting retries."""
+        return self._internal.intent_wal.reconcile()
+
     async def screenshot(
         self,
         crop: bool = False,
         element_ref: str | None = None,
         full_page: bool = False,
         path: str | None = None,
+        *,
+        image_format: Literal["png", "jpeg"] = "png",
+        quality: int = 80,
+        return_base64: bool = False,
+        timeout_s: float = 5.0,
     ) -> ToolResult:
         """Capture a screenshot. Returns a ToolResult whose content is the
-        saved PNG file path (not raw base64) and ``metadata`` carries the
-        page url/title/dimensions. See ``actions.capture.screenshot`` for
-        path resolution and ``BROWSER_USE_SCREENSHOTS_DIR`` env.
+        saved image file path (plus optional base64 in metadata when requested).
         """
         await self._fire("before_action", {"action": "screenshot", "params": {}})
         result = await capture.screenshot(
@@ -366,6 +668,10 @@ class BrowserSession(HooksMixin):
             full_page=full_page,
             path=path,
             settings=self._internal._cfg,
+            image_format=image_format,
+            quality=quality,
+            return_base64=return_base64,
+            timeout_s=timeout_s,
         )
         await self._record(result)
         return result
@@ -459,13 +765,16 @@ class BrowserSession(HooksMixin):
         await self._record(result)
         return result
 
-    async def scroll(self, direction: str = "down", amount: int = 300) -> ToolResult:
-        await self._fire("before_action", {"action": "scroll", "params": {}})
+    async def scroll(
+        self, direction: str = "down", amount: int = 300, ref: str | None = None
+    ) -> ToolResult:
+        await self._fire("before_action", {"action": "scroll", "params": {"ref": ref}})
         result = await interact.scroll(
             self._internal.client,
             self._internal.ref_cache,
             direction=direction,
             amount=amount,
+            ref=ref,
         )
         await self._record(result)
         return result
