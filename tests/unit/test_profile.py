@@ -1,13 +1,25 @@
+import socket
 from pathlib import Path
 
 import pytest
 
 from octop_browser.profile import ProfileManager
+from octop_browser.settings import OctopSettings
 
 
 @pytest.fixture()
 def tmp_profiles_dir(tmp_path: Path) -> Path:
     return tmp_path / "profiles"
+
+
+@pytest.fixture()
+def free_port_settings(tmp_path: Path) -> OctopSettings:
+    """Settings with an ephemeral CDP port, avoiding runner-wide port 9222."""
+    settings = OctopSettings(profiles_dir=tmp_path / "profiles")
+    with socket.socket() as listener:
+        listener.bind((settings.cdp_host, 0))
+        settings.cdp_port_start = listener.getsockname()[1]
+    return settings
 
 
 def test_get_or_create_creates_directory(tmp_profiles_dir: Path) -> None:
@@ -112,8 +124,10 @@ def test_list_profiles(tmp_profiles_dir: Path) -> None:
     assert set(names) == {"a", "b"}
 
 
-def test_delete_profile(tmp_profiles_dir: Path) -> None:
-    pm = ProfileManager(base_dir=tmp_profiles_dir)
+def test_delete_profile(
+    tmp_profiles_dir: Path, free_port_settings: OctopSettings
+) -> None:
+    pm = ProfileManager(base_dir=tmp_profiles_dir, settings=free_port_settings)
     profile = pm.get_or_create("temp")
     pm.delete("temp")
     assert not any(p.name == "temp" for p in pm.list_profiles())

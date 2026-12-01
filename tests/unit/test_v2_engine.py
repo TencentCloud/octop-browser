@@ -430,11 +430,17 @@ async def test_batch_execute_runs_sequence_and_short_circuits() -> None:
 
 def test_profile_manager_prune_stale_reclaims_dir_and_ports(tmp_path: Path) -> None:
     import os
+    import socket
     import time
 
     from octop_browser.profile import ProfileManager
+    from octop_browser.settings import OctopSettings
 
-    pm = ProfileManager(base_dir=tmp_path)
+    settings = OctopSettings(profiles_dir=tmp_path)
+    with socket.socket() as listener:
+        listener.bind((settings.cdp_host, 0))
+        settings.cdp_port_start = listener.getsockname()[1]
+    pm = ProfileManager(base_dir=tmp_path, settings=settings)
     p_old = pm.get_or_create("wally-old111")
     p_keep = pm.get_or_create("wally-keep222")
     p_other = pm.get_or_create("custom-user")
