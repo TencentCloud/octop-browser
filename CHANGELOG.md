@@ -7,6 +7,11 @@
 
 ## [Unreleased]
 
+### 修复
+- Windows 上录制守护进程无法启动：`asyncio` 的 Unix 域套接字 API 仅 POSIX 可用，守护进程与客户端改在 Windows 上走 `127.0.0.1` 回环 TCP，端口写入 `daemon.port`。
+- `ensure_daemon` 在子进程拉起但守护进程未就绪时错误地把 `ok` 覆盖成 `True`（`**started` 覆盖了失败标志），导致调用方继续发请求并抛出原始 `AttributeError`；现在返回 `ok: False` 并附带原因。
+- `send_request` 在平台缺少 Unix 套接字支持时返回标准的"守护进程未运行"提示，而不是泄漏原始异常。
+
 ## [1.0.1] - 2026-12-01
 
 ### 新增
