@@ -48,10 +48,13 @@ import importlib
 import importlib.util
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
+from collections import deque
 from collections.abc import AsyncGenerator, Awaitable, Callable
+from pathlib import Path
 from typing import TypedDict
 
 from octop_browser.cdp.launcher import _find_playwright_chromium
@@ -173,6 +176,91 @@ def _run_pip_install(*, quiet: bool) -> bool:
             result.returncode,
         )
     return False
+
+
+def _playwright_runtime_error() -> str | None:
+    spec = importlib.util.find_spec("playwright")
+    if not spec or not spec.origin:
+        return "Cannot locate the Playwright runtime. Reinstall the playwright package."
+    driver = Path(spec.origin).parent / "driver"
+    override = os.environ.get("PLAYWRIGHT_NODEJS_PATH")
+    node = (
+        Path(shutil.which(override) or override)
+        if override
+        else driver / ("node.exe" if sys.platform == "win32" else "node")
+    )
+    cli = driver / "package" / "cli.js"
+    if not node.is_file() or not os.access(node, os.X_OK):
+        return (
+            f"Playwright Node is missing or not executable: {node}. "
+            "Restore its execute permission or reinstall the playwright package."
+        )
+    if not cli.is_file() or not os.access(cli, os.R_OK):
+        return (
+            f"Playwright CLI is missing or unreadable: {cli}. "
+            "Reinstall the playwright package."
+        )
+    return None
+
+
+_LOCAL_ERROR = re.compile(
+    r"FileNotFoundError|Permission denied|No such file|No space left|"
+    r"Read-only file system|"
+    r"Exec format error|\b(?:ENOENT|EACCES|ENOSPC|EROFS|ENOEXEC)\b",
+    re.I,
+)
+_NETWORK_ERROR = re.compile(
+    r"\b(?:ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|getaddrinfo)\b|"
+    r"(?:HTTP(?:/\d\.\d)?|status(?: code)?|server returned code)\s*[:=]?\s*[45]\d\d\b|"
+    r"request to .* timed out|socket hang up",
+    re.I,
+)
+_ARCHIVE_ERROR = re.compile(
+    r"end of central directory|invalid zip|bad zip|size mismatch|checksum mismatch|"
+    r"executable doesn't exist",
+    re.I,
+)
+
+
+class _DownloadFailure:
+    """Keep the triggering diagnostic even if the final stack trace is long."""
+
+    def __init__(self) -> None:
+        self.tail: deque[str] = deque(maxlen=20)
+        self.reason = ""
+        self.kind = "unknown"
+
+    def record(self, line: str) -> None:
+        self.tail.append(line)
+        if _NETWORK_ERROR.search(line):
+            # An HTTP response body can contain filesystem error messages.
+            if self.kind in ("unknown", "network"):
+                self.kind, self.reason = "network", line
+        elif _LOCAL_ERROR.search(line):
+            self.kind, self.reason = "local", line
+        elif self.kind != "local" and _ARCHIVE_ERROR.search(line):
+            self.kind, self.reason = "archive", line
+        elif self.kind == "unknown" and (
+            not self.reason or re.match(r"^\w*(?:Error|Exception):", line)
+        ):
+            self.reason = line
+
+    def message(self) -> str:
+        hints = {
+            "network": "Check CDN connectivity or configure PLAYWRIGHT_DOWNLOAD_HOST.",
+            "archive": "The downloaded Chromium archive appears incomplete.",
+            "local": "Check the local Playwright runtime and filesystem.",
+            "unknown": "Chromium installer failed.",
+        }
+        lines = [hints[self.kind]]
+        if self.reason and self.reason not in self.tail:
+            lines.append(self.reason)
+        return "\n".join([*lines, *self.tail])
+
+    def can_retry(self, retried_archive: bool) -> bool:
+        return self.kind == "network" or (
+            self.kind == "archive" and not retried_archive
+        )
 
 
 def _playwright_install_cmd() -> list[str]:
@@ -329,32 +417,45 @@ def ensure_chromium(quiet: bool = True) -> bool:
             logger.error("playwright bootstrap failed")
             return False
 
+    runtime_error = _playwright_runtime_error()
+    if runtime_error:
+        logger.error(runtime_error)
+        return False
+
     ordered = race_download_sources(build_download_candidates())
-    downloaded = False
+    retried_archive = False
     for cand in ordered:
+        failure = _DownloadFailure()
         if not quiet:
             host = cand.host or "cdn.playwright.dev"
             print(f"Downloading Chromium via {cand.kind} ({host}) ...")
         try:
-            result = subprocess.run(
+            with subprocess.Popen(
                 _playwright_install_cmd(),
-                capture_output=quiet,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
                 text=True,
-                check=False,
+                errors="replace",
                 env=env_for_candidate(cand),
-            )
-        except FileNotFoundError as exc:
+            ) as proc:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    if not quiet:
+                        print(line, end="", flush=True)
+                    failure.record(line.rstrip("\n"))
+                rc = proc.wait()
+        except OSError as exc:
             logger.error("Failed to invoke playwright installer: %s", exc)
             return False
-        if result.returncode == 0:
-            downloaded = True
+        if rc == 0:
             break
         logger.warning(
-            "Playwright download via %s failed (rc=%s)",
-            cand.kind,
-            result.returncode,
+            "Installer via %s exited with code %s: %s", cand.kind, rc, failure.message()
         )
-    if not downloaded:
+        if not failure.can_retry(retried_archive):
+            return False
+        retried_archive |= failure.kind == "archive"
+    else:
         return False
 
     # Install system dependencies (Linux, best-effort).
@@ -388,7 +489,7 @@ async def _stream_subprocess(
             stderr=asyncio.subprocess.STDOUT,
             env=plain_cli_env(env),
         )
-    except FileNotFoundError as exc:
+    except OSError as exc:
         msg = f"Failed to invoke {' '.join(cmd[:3])}: {exc}"
         logger.error(msg)
         yield {"log": msg, "error": str(exc)}
@@ -404,7 +505,13 @@ async def _stream_subprocess(
                     disconnected = await disconnected
                 if disconnected:
                     proc.kill()
-                    break
+                    await proc.wait()
+                    yield {
+                        "done": True,
+                        "success": False,
+                        "error": "Client disconnected",
+                    }
+                    return
             line = await proc.stdout.readline()
             if not line:
                 break
@@ -571,15 +678,23 @@ async def install_chromium_stream(
             return
 
     # Step: download Chromium binary (race mirrors, then fall back).
+    runtime_error = _playwright_runtime_error()
+    if runtime_error:
+        yield {"done": True, "success": False, "error": runtime_error}
+        return
+
     yield {"log": "Downloading Chromium ..."}
     ordered = await asyncio.to_thread(
         race_download_sources, build_download_candidates()
     )
     if ordered:
-        yield {"log": f"Playwright CDN race winner={ordered[0].kind}"}
-    download_ok = False
-    last_error = "Chromium download failed"
+        yield {
+            "log": "Source probes measure connectivity only. The archive is unverified."
+        }
+    retried_archive = False
     for index, cand in enumerate(ordered):
+        failure = _DownloadFailure()
+        download_ok = False
         host = cand.host or "cdn.playwright.dev"
         yield {"log": f"Trying Playwright source: {cand.kind} ({host})"}
         async for event in _stream_subprocess(
@@ -590,15 +705,22 @@ async def install_chromium_stream(
             if event.get("done"):
                 download_ok = bool(event.get("success"))
                 if event.get("error"):
-                    last_error = str(event["error"])
+                    # Spawn, stream or disconnect error (not a CDN response).
+                    yield event
+                    return
             else:
+                if "log" in event:
+                    failure.record(event["log"])
                 yield event
         if download_ok:
             break
-        if index + 1 < len(ordered):
-            yield {"log": (f"Download via {cand.kind} failed; trying next source...")}
-    if not download_ok:
-        yield {"done": True, "success": False, "error": last_error}
+        if index + 1 == len(ordered) or not failure.can_retry(retried_archive):
+            yield {"done": True, "success": False, "error": failure.message()}
+            return
+        retried_archive |= failure.kind == "archive"
+        yield {"log": f"Download via {cand.kind} failed; trying next source..."}
+    else:
+        yield {"done": True, "success": False, "error": "No Chromium download sources"}
         return
 
     # Step: install system dependencies (Linux only, best-effort).

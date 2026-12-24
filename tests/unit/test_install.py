@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import sys
+from contextlib import nullcontext
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -13,6 +16,24 @@ from octop_browser.install import (
     install_chromium_stream,
 )
 from octop_browser.playwright_download import DownloadCandidate
+
+
+@pytest.fixture(autouse=True)
+def driver(tmp_path, monkeypatch):
+    package = tmp_path / "playwright"
+    driver = package / "driver"
+    (driver / "package").mkdir(parents=True)
+    (package / "__init__.py").touch()
+    node = driver / ("node.exe" if sys.platform == "win32" else "node")
+    node.touch(mode=0o755)
+    (driver / "package" / "cli.js").touch()
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delenv("PLAYWRIGHT_NODEJS_PATH", raising=False)
+    return driver
+
+
+def fake_download(rc=0, output=""):
+    return nullcontext(SimpleNamespace(stdout=output.splitlines(True), wait=lambda: rc))
 
 
 @pytest.fixture(autouse=True)
@@ -102,10 +123,93 @@ def test_ensure_chromium_pip_then_install(monkeypatch):
         return _Result()
 
     monkeypatch.setattr(install_mod.subprocess, "run", fake_run)
+
+    def popen(cmd, **_kw):
+        calls.append(list(cmd))
+        return fake_download()
+
+    monkeypatch.setattr(install_mod.subprocess, "Popen", popen)
     assert ensure_chromium(quiet=True) is True
     assert len(calls) == 2
     assert calls[0][-1] == "playwright"
     assert calls[1][-3:] == ["playwright", "install", "chromium"]
+
+
+@pytest.mark.parametrize("damage", ["missing node", "not executable", "missing CLI"])
+async def test_runtime_damage_stops_before_probe(damage, driver, monkeypatch, caplog):
+    node = driver / ("node.exe" if sys.platform == "win32" else "node")
+    path = driver / "package" / "cli.js" if damage == "missing CLI" else node
+    if damage == "not executable":
+        if sys.platform == "win32":
+            pytest.skip("POSIX execute bits")
+        path.chmod(0o644)
+    else:
+        path.unlink()
+    monkeypatch.setattr(install_mod, "chromium_executable", lambda: None)
+    monkeypatch.setattr(
+        install_mod,
+        "race_download_sources",
+        lambda *_: pytest.fail("unexpected CDN probe"),
+    )
+    assert not ensure_chromium()
+    events = [event async for event in install_chromium_stream()]
+    assert len(events) == 1
+    assert events[0]["done"] and not events[0]["success"]
+    msg = events[0]["error"]
+    assert str(path) in msg and "reinstall" in msg.lower()
+    assert "PLAYWRIGHT_DOWNLOAD_HOST" not in msg and msg in caplog.text
+
+
+def test_runtime_honors_external_node(driver, monkeypatch):
+    (driver / ("node.exe" if sys.platform == "win32" else "node")).unlink()
+    monkeypatch.setenv("PLAYWRIGHT_NODEJS_PATH", sys.executable)
+    assert install_mod._playwright_runtime_error() is None
+
+
+@pytest.mark.parametrize(
+    ("reason", "attempts", "hint"),
+    [
+        ("Error: ENOSPC: No space left on device", 1, "filesystem"),
+        ("Unrecognized installer failure", 1, "installer failed"),
+        ("Error: end of central directory record signature not found", 2, "incomplete"),
+        ("Error: server returned code 403", 3, "PLAYWRIGHT_DOWNLOAD_HOST"),
+        ("server returned code 404 body: No such file", 3, "PLAYWRIGHT_DOWNLOAD_HOST"),
+        ("RuntimeError: package metadata does not match", 1, "installer failed"),
+    ],
+)
+async def test_failed_download_diagnostics(reason, attempts, hint, monkeypatch, caplog):
+    monkeypatch.setattr(install_mod, "chromium_executable", lambda: None)
+    sources = [DownloadCandidate(str(i), str(i), str(i)) for i in range(3)]
+    monkeypatch.setattr(install_mod, "build_download_candidates", lambda: sources)
+    # The causal line can precede a long Node stack trace.
+    output = [reason, *(f"stack frame {i}" for i in range(22))]
+    hosts = []
+
+    def popen(cmd, *, env, **_kw):
+        hosts.append(env["PLAYWRIGHT_DOWNLOAD_HOST"])
+        return fake_download(1, "\n".join(output))
+
+    async def stream(cmd, *, env, **_kw):
+        hosts.append(env["PLAYWRIGHT_DOWNLOAD_HOST"])
+        for line in output:
+            yield {"log": line}
+        yield {"done": True, "success": False}
+
+    monkeypatch.setattr(install_mod.subprocess, "Popen", popen)
+    monkeypatch.setattr(install_mod, "_stream_subprocess", stream)
+    assert not ensure_chromium()
+    expected = [str(i) for i in range(attempts)]
+    assert hosts == expected
+    hosts.clear()
+    events = [event async for event in install_chromium_stream()]
+    assert hosts == expected
+    assert [e for e in events if e.get("done")] == [events[-1]]
+    assert not events[-1]["success"]
+    message = events[-1]["error"]
+    assert hint in message
+    assert reason in message
+    assert message.splitlines()[-20:] == output[-20:]
+    assert "stack frame 0" not in message and message in caplog.text
 
 
 def test_ensure_chromium_pip_failure_aborts(monkeypatch):
@@ -137,15 +241,12 @@ def test_ensure_chromium_invokes_subprocess(monkeypatch):
 
     captured: dict[str, Any] = {}
 
-    class _Result:
-        returncode = 0
-
-    def fake_run(cmd, **kwargs):
+    def popen(cmd, **kwargs):
         captured["cmd"] = cmd
         captured["kwargs"] = kwargs
-        return _Result()
+        return fake_download()
 
-    monkeypatch.setattr(install_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(install_mod.subprocess, "Popen", popen)
     assert ensure_chromium(quiet=True) is True
     assert "playwright" in captured["cmd"]
     assert captured["cmd"][-2:] == ["install", "chromium"]
@@ -162,16 +263,12 @@ def test_ensure_chromium_falls_back_to_next_source(monkeypatch):
 
     hosts: list[str] = []
 
-    class _Result:
-        def __init__(self, returncode: int) -> None:
-            self.returncode = returncode
-
-    def fake_run(cmd, **kwargs):
-        host = (kwargs.get("env") or {}).get("PLAYWRIGHT_DOWNLOAD_HOST", "")
+    def popen(cmd, **kwargs):
+        host = kwargs["env"].get("PLAYWRIGHT_DOWNLOAD_HOST", "")
         hosts.append(host)
-        return _Result(1 if host else 0)
+        return fake_download(1 if host else 0, "Error: ECONNRESET" if host else "")
 
-    monkeypatch.setattr(install_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(install_mod.subprocess, "Popen", popen)
     assert ensure_chromium(quiet=True) is True
     assert hosts == ["http://mirror", ""]
 
@@ -180,10 +277,9 @@ def test_ensure_chromium_returns_false_on_nonzero_exit(monkeypatch):
     monkeypatch.setattr(install_mod, "_find_playwright_chromium", lambda: None)
     monkeypatch.setattr(install_mod, "_playwright_available", lambda: True)
 
-    class _Result:
-        returncode = 1
-
-    monkeypatch.setattr(install_mod.subprocess, "run", lambda *a, **kw: _Result())
+    monkeypatch.setattr(
+        install_mod.subprocess, "Popen", lambda *a, **kw: fake_download(1)
+    )
     assert ensure_chromium(quiet=True) is False
 
 
@@ -194,7 +290,7 @@ def test_ensure_chromium_handles_missing_python(monkeypatch):
     def fake_run(*a, **kw):
         raise FileNotFoundError("python")
 
-    monkeypatch.setattr(install_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(install_mod.subprocess, "Popen", fake_run)
     assert ensure_chromium(quiet=True) is False
 
 
@@ -407,7 +503,7 @@ async def test_install_stream_falls_back_to_next_source(monkeypatch):
             host = None if env is None else env.get("PLAYWRIGHT_DOWNLOAD_HOST")
             hosts.append(host)
             if host:
-                yield {"log": "mirror failed"}
+                yield {"log": "Error: Download failed: server returned code 404"}
                 yield {"done": True, "success": False}
                 return
             yield {"log": "official ok"}
