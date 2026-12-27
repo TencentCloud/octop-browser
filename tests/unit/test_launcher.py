@@ -728,3 +728,170 @@ async def test_get_page_ws_url_works_without_profile(monkeypatch):
         ],
     )
     assert await get_page_ws_url(9222) == "ws://any"
+
+
+def test_track_and_reap_collects_exited_subprocess():
+    import subprocess
+    import time
+
+    from octop_browser.cdp import launcher
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(0.05)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    launcher._track_and_reap("reap-test", proc)
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if "reap-test" not in launcher._LAUNCHED_PROCS:
+            break
+        time.sleep(0.02)
+    assert proc.poll() == 0
+    assert "reap-test" not in launcher._LAUNCHED_PROCS
+
+
+async def test_launch_or_attach_reaps_killed_first_attempt_and_tracks_retry(
+    monkeypatch, tmp_path
+):
+    from octop_browser.cdp import launch_prep, launcher
+
+    class _FakeProc:
+        def __init__(self):
+            self.killed = False
+            self.waited = False
+            self._rc: int | None = None
+
+        def poll(self):
+            return self._rc
+
+        def kill(self):
+            self.killed = True
+            self._rc = -9
+
+        def wait(self, timeout=None):
+            self.waited = True
+            if self._rc is None:
+                self._rc = 0
+            return self._rc
+
+    procs: list[_FakeProc] = []
+    profile = SimpleNamespace(
+        name="retry-reap",
+        data_dir=tmp_path / "retry-reap",
+        cdp_port=9222,
+    )
+
+    async def _not_in_use(_port):
+        return False
+
+    attempts = 0
+
+    async def _fake_get_ws(_port, process=None, stderr_file=None):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("ProcessSingleton: SingletonLock already held")
+        return "ws://localhost:9222/devtools/browser/2"
+
+    def _fake_popen(*args, **kwargs):
+        p = _FakeProc()
+        procs.append(p)
+        return p
+
+    monkeypatch.setattr(launcher, "_port_in_use", _not_in_use)
+    monkeypatch.setattr(launcher, "find_chrome", lambda: "/usr/bin/chrome")
+    monkeypatch.setattr(launch_prep, "prepare_chrome_launch", lambda p: (p, {}))
+    monkeypatch.setattr(launch_prep, "recover_profile", lambda p: p)
+    monkeypatch.setattr(launcher.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(launcher, "_get_ws_url", _fake_get_ws)
+
+    ws = await launcher.launch_or_attach(profile, headless=True)
+    assert ws == "ws://localhost:9222/devtools/browser/2"
+    assert len(procs) == 2
+    assert procs[0].killed is True
+    assert procs[0].waited is True
+    import time
+
+    deadline = time.monotonic() + 1.0
+    while not procs[1].waited and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert procs[1].waited is True
+    while "retry-reap" in launcher._LAUNCHED_PROCS and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert "retry-reap" not in launcher._LAUNCHED_PROCS
+
+
+async def test_terminate_browser_reaps_tracked_process(monkeypatch, tmp_path):
+    from octop_browser.cdp import launcher
+
+    waited = False
+
+    class _FakeProc:
+        def __init__(self):
+            self._rc: int | None = None
+
+        def poll(self):
+            return self._rc
+
+        def wait(self, timeout=None):
+            nonlocal waited
+            waited = True
+            self._rc = 0
+            return 0
+
+    profile = SimpleNamespace(
+        name="term-reap",
+        data_dir=tmp_path / "term-reap",
+        cdp_port=9222,
+    )
+    proc = _FakeProc()
+    launcher._LAUNCHED_PROCS["term-reap"] = [proc]  # type: ignore[list-item]
+
+    class _Resp:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def json(self, content_type=None):
+            return {"webSocketDebuggerUrl": "ws://localhost/devtools/browser/1"}
+
+    class _Ws:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def send_json(self, _payload):
+            pass
+
+    class _Session:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        def get(self, _url):
+            return _Resp()
+
+        def ws_connect(self, _url):
+            return _Ws()
+
+    port_checks = iter([True, False])
+
+    async def _port_in_use(_host, _port):
+        return next(port_checks)
+
+    monkeypatch.setattr(launcher, "_port_in_use_at", _port_in_use)
+    monkeypatch.setattr(launcher.aiohttp, "ClientSession", _Session)
+
+    assert await terminate_browser(profile, cdp_host="localhost")
+    assert waited is True
+    assert "term-reap" not in launcher._LAUNCHED_PROCS

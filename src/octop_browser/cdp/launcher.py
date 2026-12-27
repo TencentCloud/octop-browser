@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from typing import IO, Any
 
@@ -18,6 +19,74 @@ import aiohttp
 from octop_browser.profile import Profile
 
 logger = logging.getLogger(__name__)
+
+_LAUNCHED_PROCS_LOCK = threading.Lock()
+_LAUNCHED_PROCS: dict[str, list[subprocess.Popen[Any]]] = {}
+
+
+def _untrack_proc(profile_name: str, proc: subprocess.Popen[Any]) -> None:
+    with _LAUNCHED_PROCS_LOCK:
+        procs = _LAUNCHED_PROCS.get(profile_name)
+        if not procs:
+            return
+        remaining = [p for p in procs if p is not proc]
+        if remaining:
+            _LAUNCHED_PROCS[profile_name] = remaining
+        else:
+            _LAUNCHED_PROCS.pop(profile_name, None)
+
+
+def _track_and_reap(profile_name: str, proc: subprocess.Popen[Any]) -> None:
+    """Track a launched Chrome process and reap it on exit to avoid zombies."""
+    with _LAUNCHED_PROCS_LOCK:
+        _LAUNCHED_PROCS.setdefault(profile_name, []).append(proc)
+
+    def _reap() -> None:
+        try:
+            with contextlib.suppress(Exception):
+                proc.wait()
+        finally:
+            _untrack_proc(profile_name, proc)
+
+    thread = threading.Thread(
+        target=_reap,
+        name=f"octop-browser-reap-{profile_name}",
+        daemon=True,
+    )
+    thread.start()
+
+
+def reap_exited_browsers(profile_name: str | None = None) -> int:
+    """Non-blocking sweep that cleans already-exited tracked Chrome processes."""
+    with _LAUNCHED_PROCS_LOCK:
+        names = (
+            [profile_name] if profile_name is not None else list(_LAUNCHED_PROCS.keys())
+        )
+        candidates = [
+            (name, proc)
+            for name in names
+            for proc in list(_LAUNCHED_PROCS.get(name, ()))
+        ]
+    reaped = 0
+    for name, proc in candidates:
+        try:
+            if proc.poll() is not None:
+                _untrack_proc(name, proc)
+                reaped += 1
+        except Exception:  # noqa: BLE001
+            _untrack_proc(name, proc)
+    return reaped
+
+
+async def _reap_profile_procs(profile_name: str) -> None:
+    """Wait briefly for tracked Chrome processes for *profile_name* to exit."""
+    with _LAUNCHED_PROCS_LOCK:
+        procs = list(_LAUNCHED_PROCS.get(profile_name, ()))
+    for proc in procs:
+        with contextlib.suppress(Exception):
+            await asyncio.to_thread(proc.wait, 1.0)
+    reap_exited_browsers(profile_name)
+
 
 _CHROME_PATHS_LINUX = [
     "/usr/bin/google-chrome",
@@ -520,6 +589,7 @@ async def terminate_browser(
     deadline = asyncio.get_running_loop().time() + max(timeout, 0.0)
     while asyncio.get_running_loop().time() < deadline:
         if not await _port_in_use_at(cdp_host, profile.cdp_port):
+            await _reap_profile_procs(profile.name)
             return True
         await asyncio.sleep(0.1)
 
@@ -532,6 +602,7 @@ async def terminate_browser(
     if killed:
         await asyncio.sleep(0.1)
         await asyncio.to_thread(clear_profile_locks, profile.data_dir)
+    await _reap_profile_procs(profile.name)
     return killed or not await _port_in_use_at(cdp_host, profile.cdp_port)
 
 
@@ -615,10 +686,13 @@ async def launch_or_attach(profile: Profile, headless: bool = False) -> str:
         # Chrome window foregrounded when running headed.
         if sys.platform != "darwin" or headless:
             popen_kwargs["start_new_session"] = True
+    reap_exited_browsers(profile.name)
+    proc: subprocess.Popen[Any] | None = None
+    tracked = False
     try:
         proc = subprocess.Popen(cmd, **popen_kwargs)  # noqa: S603
         try:
-            return await _get_ws_url(
+            ws_url = await _get_ws_url(
                 profile.cdp_port, process=proc, stderr_file=stderr_file
             )
         except RuntimeError as exc:
@@ -628,6 +702,8 @@ async def launch_or_attach(profile: Profile, headless: bool = False) -> str:
                 and "ProcessSingleton" not in msg
                 and "SingletonLock" not in msg
             ):
+                _track_and_reap(profile.name, proc)
+                tracked = True
                 raise
             logger.warning(
                 "Chrome launch failed for profile %s (%s); recovering and retrying",
@@ -637,6 +713,10 @@ async def launch_or_attach(profile: Profile, headless: bool = False) -> str:
             with contextlib.suppress(Exception):
                 if proc.poll() is None:
                     proc.kill()
+                proc.wait(timeout=2)
+            if proc.poll() is None:
+                _track_and_reap(profile.name, proc)
+            tracked = True
             profile = recover_profile(profile)
             profile, chrome_env = prepare_chrome_launch(profile)
             flags = _build_flags(profile, headless=headless)
@@ -649,9 +729,17 @@ async def launch_or_attach(profile: Profile, headless: bool = False) -> str:
             )
             popen_kwargs["stderr"] = stderr_file
             proc = subprocess.Popen(cmd, **popen_kwargs)  # noqa: S603
-            return await _get_ws_url(
+            tracked = False
+            ws_url = await _get_ws_url(
                 profile.cdp_port, process=proc, stderr_file=stderr_file
             )
+        _track_and_reap(profile.name, proc)
+        tracked = True
+        return ws_url
+    except BaseException:
+        if proc is not None and not tracked:
+            _track_and_reap(profile.name, proc)
+        raise
     finally:
         stderr_file.close()
 
