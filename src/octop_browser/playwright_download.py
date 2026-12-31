@@ -140,7 +140,7 @@ def race_download_sources(
         return list(candidates)
     winner = ranked[0][1]
     logger.info(
-        "Playwright CDN race winner=%s ttfb=%.3fs (n=%d)",
+        "CDN connectivity probe: first=%s ttfb=%.3fs (n=%d); archive unverified",
         winner.kind,
         ranked[0][0],
         len(ranked),
